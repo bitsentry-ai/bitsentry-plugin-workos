@@ -1,0 +1,54 @@
+{
+  "name": "@bitsentry/plugin-workos",
+  "version": "0.1.0",
+  "description": "Manage WorkOS organizations, users, memberships, invitations, SSO, Directory Sync, Audit Logs, and Admin Portal links.",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@10.32.1",
+  "main": "./dist/plugin.js",
+  "types": "./dist/plugin.d.ts",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/plugin.d.ts",
+      "default": "./dist/plugin.js"
+    },
+    "./plugin": {
+      "types": "./dist/plugin.d.ts",
+      "default": "./dist/plugin.js"
+    }
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc6 -p tsconfig.build.json",
+    "format": "prettier --check .",
+    "format:fix": "prettier --write .",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "test": "vitest run",
+    "typecheck": "tsc6 -p tsconfig.json --noEmit",
+    "knip": "knip"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+ssh://git@github.com/bitsentry-ai/bitsentry-plugin-workos.git"
+  },
+  "bugs": {
+    "url": "https://github.com/bitsentry-ai/bitsentry-plugin-workos/issues"
+  },
+  "homepage": "https://github.com/bitsentry-ai/bitsentry-plugin-workos#readme",
+  "devDependencies": {
+    "@bitsentry/plugin-sdk": "^0.1.0",
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^25.3.0",
+    "eslint": "^10.5.0",
+    "eslint-plugin-sonarjs": "^4.2.2",
+    "eslint-plugin-unicorn": "^68.0.0",
+    "globals": "^17.6.0",
+    "prettier": "^3.8.3",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "typescript-eslint": "^8.63.0",
+    "vitest": "^4.0.8",
+    "knip": "6.42.1"
+  }
+}
