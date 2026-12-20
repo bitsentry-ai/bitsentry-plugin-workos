@@ -117,6 +117,66 @@ describe("workos plugin", () => {
     });
   });
 
+  it("reports a redirect even when cancelling its body fails", async () => {
+    const body = new ReadableStream({
+      cancel() {
+        throw new Error("reset");
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(new Response(body, { status: 307 })),
+    );
+
+    const result = await executeAction("list_users", {});
+
+    expect(result.ok).toBe(false);
+    expect(result.status).toBe(307);
+    expect(result.summary).toContain("answered with a redirect (HTTP 307)");
+  });
+
+  it("refuses sparse arrays instead of skipping their holes", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      executeAction("list_events", { events: Array.from({ length: 1 }) }),
+    ).rejects.toThrow("events must contain only non-empty strings");
+    await expect(
+      executeAction("list_events", { events: new Array<string>(1) }),
+    ).rejects.toThrow("events must contain only non-empty strings");
+    await expect(
+      executeAction("create_organization", {
+        name: "Acme",
+        domain_data: new Array<unknown>(1),
+      }),
+    ).rejects.toThrow("domain_data entries must be objects");
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the deadline passes between the deadline checks", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+    const now = Date.now();
+    vi.spyOn(Date, "now")
+      .mockReturnValueOnce(now)
+      .mockReturnValue(now + 1);
+
+    await expect(
+      executeAction(
+        "delete_organization",
+        { id: "org_1", confirm: true },
+        { operation: { deadlineAt: now + 1 } },
+      ),
+    ).rejects.toThrow(
+      "time limit has already passed. Nothing was sent to WorkOS.",
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("refuses a response body larger than the SDK limit", async () => {
     vi.stubGlobal(
       "fetch",

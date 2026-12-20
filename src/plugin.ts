@@ -13,8 +13,16 @@ import {
   readBoundedText,
   redactText,
 } from "@bitsentry/plugin-sdk/http";
-import { isPlainRecord, readString } from "@bitsentry/plugin-sdk/parsers";
-import { pluginError, pluginSuccess } from "@bitsentry/plugin-sdk/runtime";
+import {
+  isPlainRecord,
+  readRecordArray,
+  readString,
+} from "@bitsentry/plugin-sdk/parsers";
+import {
+  pluginError,
+  pluginField,
+  pluginSuccess,
+} from "@bitsentry/plugin-sdk/runtime";
 
 import { ALL_ACTION_SPECS } from "./actions";
 import {
@@ -71,11 +79,7 @@ function buildRequestUrl(
 }
 
 function describeFieldErrors(value: unknown): string {
-  if (!Array.isArray(value)) {
-    return "";
-  }
-  return value
-    .filter((entry) => isPlainRecord(entry))
+  return readRecordArray(value)
     .map((entry) => {
       const field = readString(entry.field);
       const code = readString(entry.code) || readString(entry.message);
@@ -145,12 +149,16 @@ function buildCall(
       "idempotency_key",
     );
   }
-  const deadline = checkOperationDeadline(context.operation);
-  if (deadline !== undefined) {
-    const cancelled = deadline.kind === "cancelled";
+  const { operation } = context;
+  const deadline = checkOperationDeadline(operation);
+  const { signal, remainingMs } = deadlineSignal(
+    operation,
+    DEFAULT_HTTP_TIMEOUT_MS,
+  );
+  if (deadline !== undefined || remainingMs <= 0 || signal.aborted) {
+    const cancelled = operation?.signal?.aborted === true;
     throw new Error(cancelled ? STEP_CANCELLED : STEP_EXPIRED);
   }
-  const { signal } = deadlineSignal(context.operation, DEFAULT_HTTP_TIMEOUT_MS);
   return {
     url,
     apiKey,
@@ -209,7 +217,7 @@ async function executeWorkosRequest(
   try {
     response = await fetch(call.url, call.init);
     if (response.status >= 300 && response.status < 400) {
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => undefined);
       return pluginError(
         response.status,
         `WorkOS ${action.id} answered with a redirect (HTTP ${String(response.status)}). BitSentry does not follow redirects from WorkOS.`,
@@ -238,10 +246,8 @@ async function executeWorkosRequest(
     return pluginError(status, summary);
   }
 
-  if (text.trim().length === 0) {
-    return pluginSuccess(buildSuccessSummary(action.id, null), null, status);
-  }
-  const parsed = parseJsonSafely(text);
+  const empty = text.trim().length === 0;
+  const parsed = empty ? { ok: true, value: null } : parseJsonSafely(text);
   if (!parsed.ok) {
     return pluginSuccess(
       `WorkOS ${action.id} succeeded, but its response was not JSON`,
@@ -265,14 +271,11 @@ const plugin: DesktopCodePlugin = {
     "Manage WorkOS organizations, users, memberships, invitations, SSO, Directory Sync, Audit Logs, and Admin Portal links.",
   auth: {
     fields: [
-      {
-        key: "apiKey",
-        label: "WorkOS API key",
+      pluginField("apiKey", "WorkOS API key", {
         placeholder: "sk_...",
-        type: "string",
         required: true,
         secret: true,
-      },
+      }),
     ],
   },
   actions: ALL_ACTION_SPECS.map((spec) => ({

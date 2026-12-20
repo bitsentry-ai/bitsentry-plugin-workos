@@ -135,7 +135,7 @@ export function readStringArray(
   if (value !== undefined && !Array.isArray(value)) {
     throw new Error(`${key} must be an array of non-empty strings`);
   }
-  const items = (value ?? []).map((item: unknown) => {
+  const items = Array.from(value ?? [], (item: unknown) => {
     if (typeof item !== "string" || item.trim().length === 0) {
       throw new Error(`${key} must contain only non-empty strings`);
     }
@@ -395,7 +395,7 @@ export const DOMAIN_DATA: Param = param(
         "domain_data must be an array of { domain, state } objects",
       );
     }
-    return value.map((entry: unknown) => {
+    return Array.from(value, (entry: unknown) => {
       if (!isPlainRecord(entry)) {
         throw new Error(
           "domain_data entries must be objects with domain and state",
@@ -447,8 +447,7 @@ export interface ActionDef {
   id: string;
   title: string;
   description: string;
-  method: HttpMethod;
-  path: string;
+  route: `${HttpMethod} /${string}`;
   params?: readonly Param[];
   confirm?: string;
   noPasswords?: true;
@@ -457,7 +456,12 @@ export interface ActionDef {
   check?: (input: Input) => void;
 }
 
-function prepareRequest(def: ActionDef, input: Input): PreparedRequest {
+function prepareRequest(
+  def: ActionDef,
+  method: HttpMethod,
+  template: string,
+  input: Input,
+): PreparedRequest {
   const params = def.params ?? [];
   if (def.confirm !== undefined) {
     requireConfirm(input, def.confirm);
@@ -465,7 +469,7 @@ function prepareRequest(def: ActionDef, input: Input): PreparedRequest {
   if (def.noPasswords === true) {
     assertNoPasswordFields(input);
   }
-  const path = def.path.replaceAll(/\{(\w+)\}/g, (_match, key: string) =>
+  const path = template.replaceAll(/\{(\w+)\}/g, (_match, key: string) =>
     readPathParam(input, key),
   );
   def.check?.(input);
@@ -484,10 +488,10 @@ function prepareRequest(def: ActionDef, input: Input): PreparedRequest {
   if (def.requireAny !== undefined && Object.keys(values).length === 0) {
     throw new Error(def.requireAny);
   }
-  const request: PreparedRequest = { method: def.method, path };
-  if (def.method === "GET") {
+  const request: PreparedRequest = { method, path };
+  if (method === "GET") {
     request.query = values;
-  } else if (def.method !== "DELETE" && def.noBody !== true) {
+  } else if (method !== "DELETE" && def.noBody !== true) {
     request.body = values;
   }
   if (idempotencyKey !== undefined) {
@@ -498,6 +502,11 @@ function prepareRequest(def: ActionDef, input: Input): PreparedRequest {
 
 /** Turns a declarative action definition into a WorkOS action spec. */
 export function defineAction(def: ActionDef): WorkosActionSpec {
+  const method = HTTP_METHODS.find((m) => def.route.startsWith(`${m} /`));
+  if (method === undefined) {
+    throw new Error(`${def.id} has an invalid route`);
+  }
+  const template = def.route.slice(method.length + 1);
   const fields = (def.params ?? []).map((entry) => entry.field);
   if (def.confirm !== undefined) {
     fields.push(CONFIRM_DELETE_FIELD);
@@ -506,8 +515,8 @@ export function defineAction(def: ActionDef): WorkosActionSpec {
     id: def.id,
     title: def.title,
     description: def.description,
-    riskLevel: def.method === "GET" ? "read" : "write",
+    riskLevel: method === "GET" ? "read" : "write",
     fields,
-    prepare: (input) => prepareRequest(def, input),
+    prepare: (input) => prepareRequest(def, method, template, input),
   };
 }
