@@ -1,6 +1,6 @@
 # BitSentry WorkOS Plugin
 
-`@bitsentry/plugin-workos` is a BitSentry Desktop code plugin for the WorkOS management API (`https://api.workos.com`). It uses plain `fetch` with zero runtime dependencies.
+`@bitsentry/plugin-workos` is a BitSentry Desktop code plugin for the WorkOS management API (`https://api.workos.com`). It uses plain `fetch` and the zod-free runtime helpers of `@bitsentry/plugin-sdk`.
 
 ## Authentication
 
