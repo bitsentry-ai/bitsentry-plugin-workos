@@ -7,6 +7,7 @@ import {
 } from "@bitsentry/plugin-sdk";
 import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 
+import { action, req } from "./input";
 import { plugin } from "./plugin";
 
 const TEST_API_KEY = "sk_test_secret_value_12345";
@@ -153,7 +154,102 @@ describe("workos plugin", () => {
         domain_data: new Array<unknown>(1),
       }),
     ).rejects.toThrow("domain_data entries must be objects");
+    await expect(
+      executeAction("api_get", {
+        path: "/organizations",
+        query: { domains: new Array<string>(1) },
+      }),
+    ).rejects.toThrow("query.domains must be a string, number, boolean");
+    await expect(
+      executeAction("api_request", {
+        method: "POST",
+        path: "/organizations",
+        body: new Array<unknown>(1),
+      }),
+    ).rejects.toThrow("body must be JSON-serializable");
 
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses cyclic, overly nested, and reserved-key JSON payloads", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    await expect(
+      executeAction("api_request", {
+        method: "POST",
+        path: "/organizations",
+        body: cyclic,
+      }),
+    ).rejects.toThrow("body must be JSON-serializable");
+
+    let deep: Record<string, unknown> = { leaf: true };
+    for (let depth = 0; depth < 35; depth += 1) {
+      deep = { child: deep };
+    }
+    await expect(
+      executeAction("api_request", {
+        method: "POST",
+        path: "/organizations",
+        body: deep,
+      }),
+    ).rejects.toThrow("body must be JSON-serializable");
+
+    const polluted: unknown = JSON.parse('{"__proto__":{"polluted":true}}');
+    await expect(
+      executeAction("api_request", {
+        method: "POST",
+        path: "/organizations",
+        body: polluted,
+      }),
+    ).rejects.toThrow("body must be JSON-serializable");
+
+    const pollutedMeta: unknown = JSON.parse('{"__proto__":"bad"}');
+    await expect(
+      executeAction("create_organization", {
+        name: "Acme",
+        metadata: pollutedMeta,
+      }),
+    ).rejects.toThrow("metadata.__proto__ is not allowed");
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("enforces DELETE confirm and declared path params at action definition time", () => {
+    expect(() =>
+      action("bad_delete", "DELETE /items/{id}", "Delete item.", [
+        req("id", "item_..."),
+      ]),
+    ).toThrow("bad_delete must require confirm for DELETE");
+
+    expect(() =>
+      action("bad_route", "GET /items/{missing}", "Get item.", []),
+    ).toThrow("bad_route route misses required path param missing");
+  });
+
+  it("skips creating a timeout signal when deadline preflight already fails", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+
+    await expect(
+      executeAction(
+        "list_users",
+        {},
+        { operation: { deadlineAt: Number.NaN } },
+      ),
+    ).rejects.toThrow("time limit has already passed");
+    await expect(
+      executeAction(
+        "list_users",
+        {},
+        { operation: { deadlineAt: Date.now() - 10 } },
+      ),
+    ).rejects.toThrow("time limit has already passed");
+
+    expect(timeoutSpy).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

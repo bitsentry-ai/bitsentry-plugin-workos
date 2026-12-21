@@ -15,6 +15,7 @@ import {
 } from "@bitsentry/plugin-sdk/http";
 import {
   isPlainRecord,
+  readOptionalString,
   readRecordArray,
   readString,
 } from "@bitsentry/plugin-sdk/parsers";
@@ -25,11 +26,7 @@ import {
 } from "@bitsentry/plugin-sdk/runtime";
 
 import { ALL_ACTION_SPECS } from "./actions";
-import {
-  isQueryPrimitive,
-  type PreparedRequest,
-  type WorkosActionSpec,
-} from "./input";
+import { isQueryPrimitive, type WorkosActionSpec } from "./input";
 
 const WORKOS_API_BASE = "https://api.workos.com";
 const MAX_ERROR_DETAIL_LENGTH = 300;
@@ -40,10 +37,10 @@ const WRITE_OUTCOME =
 const HEADER_VALUE_PATTERN = /^[!-~]+$/;
 
 function readHeaderValue(value: unknown, key: string): string {
-  if (typeof value !== "string" || value.trim().length === 0) {
+  const trimmed = readOptionalString(value);
+  if (trimmed === undefined) {
     throw new Error(`${key} must be a non-empty string`);
   }
-  const trimmed = value.trim();
   if (!HEADER_VALUE_PATTERN.test(trimmed)) {
     throw new Error(
       `${key} must use only printable ASCII characters without spaces`,
@@ -54,39 +51,25 @@ function readHeaderValue(value: unknown, key: string): string {
 
 function buildRequestUrl(
   path: string,
-  query: Record<string, unknown> = {},
+  query?: Record<string, unknown>,
 ): string {
-  const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(query)) {
-    const items: unknown[] = Array.isArray(value) ? value : [value];
-    const text = items
-      .filter((item) => isQueryPrimitive(item))
-      .map(String)
-      .join(",");
-    if (text.length > 0) {
-      params.set(key, text);
-    }
-  }
-  const queryString = params.toString();
-  const url = new URL(
-    queryString.length > 0 ? `${path}?${queryString}` : path,
-    WORKOS_API_BASE,
-  );
+  const url = new URL(path, WORKOS_API_BASE);
   if (url.origin !== WORKOS_API_BASE) {
     throw new Error("path must resolve to https://api.workos.com");
   }
+  if (query !== undefined) {
+    for (const [key, value] of Object.entries(query)) {
+      const items: unknown[] = Array.isArray(value) ? value : [value];
+      const text = items
+        .filter((item) => isQueryPrimitive(item))
+        .map(String)
+        .join(",");
+      if (text.length > 0) {
+        url.searchParams.set(key, text);
+      }
+    }
+  }
   return url.toString();
-}
-
-function describeFieldErrors(value: unknown): string {
-  return readRecordArray(value)
-    .map((entry) => {
-      const field = readString(entry.field);
-      const code = readString(entry.code) || readString(entry.message);
-      return field.length > 0 ? `${field} ${code}` : code;
-    })
-    .filter((text) => text.length > 0)
-    .join(", ");
 }
 
 function extractErrorDetail(rawText: string, apiKey: string): string {
@@ -100,12 +83,21 @@ function extractErrorDetail(rawText: string, apiKey: string): string {
     readString(body.message) ||
     readString(body.error_description) ||
     readString(body.error);
-  const parts = [code, message === code ? "" : message].filter(
-    (part) => part.length > 0,
-  );
-  const fieldErrors = describeFieldErrors(body.errors);
-  if (fieldErrors.length > 0) {
-    parts.push(`(${fieldErrors})`);
+  const fields = readRecordArray(body.errors)
+    .map((entry) => {
+      const field = readString(entry.field);
+      const detail = readString(entry.code) || readString(entry.message);
+      return field.length > 0 ? `${field} ${detail}` : detail;
+    })
+    .filter((text) => text.length > 0)
+    .join(", ");
+  const parts = [
+    code,
+    message === code ? "" : message,
+    fields.length > 0 ? `(${fields})` : "",
+  ].filter((part) => part.length > 0);
+  if (parts.length === 0) {
+    return "";
   }
   const detail = redactText(parts.join(": "), { secrets: [apiKey] });
   if (detail.length <= MAX_ERROR_DETAIL_LENGTH) {
@@ -130,59 +122,60 @@ interface PreparedCall {
   apiKey: string;
 }
 
-function buildCall(
-  context: DesktopPluginCodeActionContext,
-  request: PreparedRequest,
-): PreparedCall {
-  const apiKey = readHeaderValue(context.auth.apiKey, "apiKey");
-  const url = buildRequestUrl(request.path, request.query);
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${apiKey}`,
-    Accept: "application/json",
-  };
-  if (request.body !== undefined) {
-    headers["Content-Type"] = "application/json";
-  }
-  if (request.idempotencyKey !== undefined) {
-    headers["Idempotency-Key"] = readHeaderValue(
-      request.idempotencyKey,
-      "idempotency_key",
+function resolveSignal(
+  operation: DesktopPluginCodeActionContext["operation"],
+): AbortSignal {
+  if (checkOperationDeadline(operation) === undefined) {
+    const { signal, remainingMs } = deadlineSignal(
+      operation,
+      DEFAULT_HTTP_TIMEOUT_MS,
     );
+    if (remainingMs > 0 && !signal.aborted) {
+      return signal;
+    }
   }
-  const { operation } = context;
-  const deadline = checkOperationDeadline(operation);
-  const { signal, remainingMs } = deadlineSignal(
-    operation,
-    DEFAULT_HTTP_TIMEOUT_MS,
-  );
-  if (deadline !== undefined || remainingMs <= 0 || signal.aborted) {
-    const cancelled = operation?.signal?.aborted === true;
-    throw new Error(cancelled ? STEP_CANCELLED : STEP_EXPIRED);
-  }
-  return {
-    url,
-    apiKey,
-    init: {
-      method: request.method,
-      headers,
-      body:
-        request.body === undefined ? undefined : JSON.stringify(request.body),
-      signal,
-      redirect: "manual",
-    },
-  };
+  const cancelled = operation?.signal?.aborted === true;
+  throw new Error(cancelled ? STEP_CANCELLED : STEP_EXPIRED);
 }
 
 function prepareCall(
   context: DesktopPluginCodeActionContext,
-  action: WorkosActionSpec,
+  actionId: string,
+  prepare: WorkosActionSpec["prepare"],
 ): PreparedCall {
   try {
-    return buildCall(context, action.prepare(context.input));
+    const request = prepare(context.input);
+    const apiKey = readHeaderValue(context.auth.apiKey, "apiKey");
+    const url = buildRequestUrl(request.path, request.query);
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${apiKey}`,
+      Accept: "application/json",
+    };
+    if (request.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (request.idempotencyKey !== undefined) {
+      headers["Idempotency-Key"] = readHeaderValue(
+        request.idempotencyKey,
+        "idempotency_key",
+      );
+    }
+    return {
+      url,
+      apiKey,
+      init: {
+        method: request.method,
+        headers,
+        body:
+          request.body === undefined ? undefined : JSON.stringify(request.body),
+        signal: resolveSignal(context.operation),
+        redirect: "manual",
+      },
+    };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(
-      `WorkOS ${action.id} was refused: ${reason}. Nothing was sent to WorkOS.`,
+      `WorkOS ${actionId} was refused: ${reason}. Nothing was sent to WorkOS.`,
       { cause: error },
     );
   }
@@ -190,7 +183,7 @@ function prepareCall(
 
 function describeTransportFailure(
   context: DesktopPluginCodeActionContext,
-  action: WorkosActionSpec,
+  actionId: string,
   call: PreparedCall,
   error: unknown,
 ): string {
@@ -204,14 +197,15 @@ function describeTransportFailure(
   }
   const outcome =
     call.init.method === "GET" ? "Nothing was changed." : WRITE_OUTCOME;
-  return `WorkOS ${action.id} ${reason}. ${outcome}`;
+  return `WorkOS ${actionId} ${reason}. ${outcome}`;
 }
 
 async function executeWorkosRequest(
   context: DesktopPluginCodeActionContext,
-  action: WorkosActionSpec,
+  actionId: string,
+  prepare: WorkosActionSpec["prepare"],
 ): Promise<DesktopPluginCodeActionHandlerResult> {
-  const call = prepareCall(context, action);
+  const call = prepareCall(context, actionId, prepare);
   let response: Response;
   let text: string;
   try {
@@ -220,7 +214,7 @@ async function executeWorkosRequest(
       await response.body?.cancel().catch(() => undefined);
       return pluginError(
         response.status,
-        `WorkOS ${action.id} answered with a redirect (HTTP ${String(response.status)}). BitSentry does not follow redirects from WorkOS.`,
+        `WorkOS ${actionId} answered with a redirect (HTTP ${String(response.status)}). BitSentry does not follow redirects from WorkOS.`,
       );
     }
     text = await readBoundedText(
@@ -229,7 +223,7 @@ async function executeWorkosRequest(
       call.init.signal,
     );
   } catch (error) {
-    throw new Error(describeTransportFailure(context, action, call, error), {
+    throw new Error(describeTransportFailure(context, actionId, call, error), {
       cause: error,
     });
   }
@@ -237,11 +231,12 @@ async function executeWorkosRequest(
 
   if (!response.ok) {
     const detail = extractErrorDetail(text, call.apiKey);
-    const prefix = `WorkOS ${action.id} failed (HTTP ${String(status)})`;
+    const prefix = `WorkOS ${actionId} failed (HTTP ${String(status)})`;
     const summary = detail.length > 0 ? `${prefix}: ${detail}` : prefix;
     if (status === 429) {
-      const retryAfter = response.headers.get("retry-after");
-      return pluginError(status, summary, { retryAfter });
+      return pluginError(status, summary, {
+        retryAfter: response.headers.get("retry-after"),
+      });
     }
     return pluginError(status, summary);
   }
@@ -250,13 +245,13 @@ async function executeWorkosRequest(
   const parsed = empty ? { ok: true, value: null } : parseJsonSafely(text);
   if (!parsed.ok) {
     return pluginSuccess(
-      `WorkOS ${action.id} succeeded, but its response was not JSON`,
+      `WorkOS ${actionId} succeeded, but its response was not JSON`,
       null,
       status,
     );
   }
   return pluginSuccess(
-    buildSuccessSummary(action.id, parsed.value),
+    buildSuccessSummary(actionId, parsed.value),
     parsed.value,
     status,
   );
@@ -278,13 +273,9 @@ const plugin: DesktopCodePlugin = {
       }),
     ],
   },
-  actions: ALL_ACTION_SPECS.map((spec) => ({
-    id: spec.id,
-    title: spec.title,
-    description: spec.description,
-    riskLevel: spec.riskLevel,
-    fields: spec.fields,
-    execute: (context) => executeWorkosRequest(context, spec),
+  actions: ALL_ACTION_SPECS.map(({ prepare, ...meta }) => ({
+    ...meta,
+    execute: (context) => executeWorkosRequest(context, meta.id, prepare),
   })),
 };
 

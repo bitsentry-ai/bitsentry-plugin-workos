@@ -1,6 +1,13 @@
-import type { DesktopPluginFieldDefinition } from "@bitsentry/plugin-sdk";
-import { isPlainRecord } from "@bitsentry/plugin-sdk/parsers";
+import type {
+  DesktopCodePluginAction,
+  DesktopPluginFieldDefinition,
+} from "@bitsentry/plugin-sdk";
 import {
+  isPlainRecord,
+  readOptionalString,
+} from "@bitsentry/plugin-sdk/parsers";
+import {
+  RESERVED_OBJECT_KEYS,
   pluginField,
   type PluginFieldOptions,
 } from "@bitsentry/plugin-sdk/runtime";
@@ -11,7 +18,7 @@ export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
 
 type HttpMethod = (typeof HTTP_METHODS)[number];
 
-export interface PreparedRequest {
+interface PreparedRequest {
   method: HttpMethod;
   path: string;
   query?: Record<string, unknown>;
@@ -19,28 +26,25 @@ export interface PreparedRequest {
   idempotencyKey?: string;
 }
 
-export interface WorkosActionSpec {
-  id: string;
-  title: string;
-  description: string;
-  riskLevel: "read" | "write";
-  fields: DesktopPluginFieldDefinition[];
+export type WorkosActionSpec = Omit<DesktopCodePluginAction, "execute"> & {
   prepare: (input: Input) => PreparedRequest;
-}
+};
 
 interface Param {
   field: DesktopPluginFieldDefinition;
-  read: (input: Input) => unknown;
-  at?: "path" | "header";
+  max?: number;
+  allowed?: readonly string[];
+  parse?: (raw: unknown) => unknown;
 }
 
-type ParamOptions = Omit<PluginFieldOptions, "type" | "enumValues"> & {
+type FieldOpts = Omit<PluginFieldOptions, "type" | "enumValues"> & {
+  label?: string;
   enumValues?: readonly string[];
 };
 
-const METADATA_CREATE_HINT = "Optional JSON object of string key/value pairs.";
-const METADATA_UPDATE_HINT =
-  "Optional JSON object of string values (use null to remove a key).";
+type ParamArg = string | FieldOpts;
+
+const MAX_JSON_DEPTH = 32;
 const ORDER_VALUES = ["asc", "desc"] as const;
 const DOMAIN_DATA_STATES = ["verified", "pending"] as const;
 const FORBIDDEN_PASSWORD_FIELDS = [
@@ -48,6 +52,14 @@ const FORBIDDEN_PASSWORD_FIELDS = [
   "password_hash",
   "password_hash_type",
 ] as const;
+
+function humanize(key: string): string {
+  const text = key
+    .replaceAll("_", " ")
+    .replace(/\bid(s?)\b/g, "ID$1")
+    .replace(/\burl\b/g, "URL");
+  return `${text.slice(0, 1).toUpperCase()}${text.slice(1)}`;
+}
 
 export function isQueryPrimitive(
   value: unknown,
@@ -59,63 +71,79 @@ export function isQueryPrimitive(
   );
 }
 
-export function isJsonSerializable(value: unknown): boolean {
-  if (value === null || isQueryPrimitive(value)) {
-    return true;
-  }
+function isJsonCollection(
+  value: object,
+  seen: Set<object>,
+  validated: Map<object, number>,
+  depth: number,
+): boolean {
   if (Array.isArray(value)) {
-    return value.every((item) => isJsonSerializable(item));
+    for (const item of value) {
+      if (!isJsonSerializable(item, seen, validated, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
   }
   return (
     isPlainRecord(value) &&
-    Object.values(value).every((item) => isJsonSerializable(item))
+    Object.entries(value).every(
+      ([key, entry]) =>
+        !RESERVED_OBJECT_KEYS.has(key) &&
+        isJsonSerializable(entry, seen, validated, depth + 1),
+    )
   );
 }
 
-export function readString(input: Input, key: string, required: true): string;
-export function readString(
-  input: Input,
-  key: string,
-  required?: boolean,
-): string | undefined;
-export function readString(
-  input: Input,
-  key: string,
-  required = false,
-): string | undefined {
-  const value = input[key];
-  if (value === undefined && !required) {
-    return undefined;
+export function isJsonSerializable(
+  value: unknown,
+  seen = new Set<object>(),
+  validated = new Map<object, number>(),
+  depth = 0,
+): boolean {
+  if (depth > MAX_JSON_DEPTH) {
+    return false;
   }
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new Error(`${key} must be a non-empty string`);
+  if (value === null || isQueryPrimitive(value)) {
+    return true;
   }
-  return value.trim();
+  if (typeof value !== "object" || seen.has(value)) {
+    return false;
+  }
+  const knownDepth = validated.get(value);
+  if (knownDepth !== undefined && knownDepth >= depth) {
+    return true;
+  }
+  seen.add(value);
+  try {
+    const ok = isJsonCollection(value, seen, validated, depth);
+    if (ok) {
+      validated.set(value, depth);
+    }
+    return ok;
+  } finally {
+    seen.delete(value);
+  }
 }
 
-export function readEnum<T extends string>(
-  input: Input,
-  key: string,
-  allowed: readonly T[],
-  required: true,
-): T;
-export function readEnum<T extends string>(
-  input: Input,
-  key: string,
-  allowed: readonly T[],
-  required?: boolean,
-): T | undefined;
-export function readEnum<T extends string>(
-  input: Input,
-  key: string,
-  allowed: readonly T[],
-  required = false,
-): T | undefined {
-  const value = input[key];
-  if (value === undefined && !required) {
-    return undefined;
+function requireText(input: Input, key: string): string {
+  const text = readOptionalString(input[key]);
+  if (text === undefined) {
+    throw new Error(`${key} must be a non-empty string`);
   }
-  const matched = allowed.find((item) => item === value);
+  return text;
+}
+
+export function readString(input: Input, key: string): string | undefined {
+  return input[key] === undefined ? undefined : requireText(input, key);
+}
+
+export function requireEnum<T extends string>(
+  input: Input,
+  key: string,
+  allowed: readonly T[],
+): T {
+  const matched = allowed.find((item) => item === input[key]);
   if (matched === undefined) {
     throw new Error(`${key} must be one of: ${allowed.join(", ")}`);
   }
@@ -125,10 +153,10 @@ export function readEnum<T extends string>(
 export function readStringArray(
   input: Input,
   key: string,
-  options: { required?: boolean; allowed?: readonly string[] } = {},
+  required = false,
+  allowed?: readonly string[],
 ): string[] | undefined {
   const value = input[key];
-  const required = options.required === true;
   if (value === undefined && !required) {
     return undefined;
   }
@@ -136,15 +164,15 @@ export function readStringArray(
     throw new Error(`${key} must be an array of non-empty strings`);
   }
   const items = Array.from(value ?? [], (item: unknown) => {
-    if (typeof item !== "string" || item.trim().length === 0) {
+    const text = readOptionalString(item);
+    if (text === undefined) {
       throw new Error(`${key} must contain only non-empty strings`);
     }
-    return item.trim();
+    return text;
   });
   if (required && items.length === 0) {
     throw new Error(`${key} must be a non-empty array of strings`);
   }
-  const { allowed } = options;
   if (allowed !== undefined && items.some((item) => !allowed.includes(item))) {
     throw new Error(`${key} entries must be one of: ${allowed.join(", ")}`);
   }
@@ -152,7 +180,7 @@ export function readStringArray(
 }
 
 function readPathParam(input: Input, key: string): string {
-  const value = readString(input, key, true);
+  const value = requireText(input, key);
   if (value === "." || value === "..") {
     throw new Error(`${key} must not be "." or ".."`);
   }
@@ -176,251 +204,149 @@ export function assertNoPasswordFields(input: Input): void {
   }
 }
 
-export function decodePath(path: string): string {
-  try {
-    return decodeURIComponent(path);
-  } catch {
-    throw new Error("path has invalid percent-encoding");
+function readParam(param: Param, input: Input): unknown {
+  const { field, max = Number.MAX_SAFE_INTEGER, allowed, parse } = param;
+  const { key, type, required, enumValues } = field;
+  if (type === "string_array") {
+    return readStringArray(input, key, required, allowed);
   }
-}
-
-const WHITESPACE_OR_CONTROL_PATTERN = /[\s\p{Cc}]/u;
-
-export function readApiPath(input: Input): string {
-  const raw = input.path;
-  if (typeof raw !== "string" || raw.length === 0) {
-    throw new Error('path must be a non-empty string starting with "/"');
-  }
-  if (!raw.startsWith("/")) {
-    throw new Error('path must start with a single "/"');
-  }
-  if (raw.includes("//") || raw.includes("://") || raw.includes("\\")) {
-    throw new Error('path must be a relative path without "//" or a scheme');
-  }
-  if (raw.includes("?") || raw.includes("#")) {
-    throw new Error(
-      'path must not contain "?" or "#"; pass query parameters in the query field',
-    );
-  }
-  if (WHITESPACE_OR_CONTROL_PATTERN.test(raw)) {
-    throw new Error("path must not contain whitespace or control characters");
-  }
-  const decoded = decodePath(raw);
-  if (decoded.includes("//") || decoded.includes("\\")) {
-    throw new Error('path must not contain "//" or "\\" once decoded');
-  }
-  if (
-    decoded.split("/").some((segment) => segment === "." || segment === "..")
-  ) {
-    throw new Error('path must not contain "." or ".." segments');
-  }
-  return raw;
-}
-
-export function readQueryJson(
-  input: Input,
-): Record<string, unknown> | undefined {
-  const raw = input.query;
-  if (raw === undefined) {
+  const raw = input[key];
+  if (raw === undefined && !required) {
     return undefined;
   }
-  if (!isPlainRecord(raw)) {
-    throw new Error("query must be a JSON object");
-  }
-  for (const [key, value] of Object.entries(raw)) {
-    const valid =
-      value === undefined ||
-      isQueryPrimitive(value) ||
-      (Array.isArray(value) && value.every((item) => isQueryPrimitive(item)));
-    if (!valid) {
-      throw new Error(
-        `query.${key} must be a string, number, boolean, or array of those`,
-      );
+  if (type === "string") {
+    if (enumValues !== undefined) {
+      return requireEnum(input, key, enumValues);
     }
+    return requireText(input, key);
+  }
+  if (type === "boolean") {
+    if (typeof raw !== "boolean") {
+      throw new Error(`${key} must be a boolean`);
+    }
+    return raw;
+  }
+  if (type === "number") {
+    if (
+      typeof raw !== "number" ||
+      !Number.isSafeInteger(raw) ||
+      raw < 1 ||
+      raw > max
+    ) {
+      throw new Error(`${key} must be an integer between 1 and ${String(max)}`);
+    }
+    return raw;
+  }
+  if (parse !== undefined) {
+    return parse(raw);
+  }
+  if (!isPlainRecord(raw) || !isJsonSerializable(raw)) {
+    throw new Error(`${key} must be a JSON object`);
   }
   return raw;
 }
 
-function param(
+function makeField(
   key: string,
-  label: string,
   type: PluginFieldOptions["type"],
-  read: Param["read"],
-  options: ParamOptions & { at?: Param["at"] } = {},
-): Param {
-  const { at, enumValues, ...fieldOptions } = options;
-  const field = pluginField(key, label, {
-    ...fieldOptions,
+  arg: ParamArg = {},
+): DesktopPluginFieldDefinition {
+  const opts: FieldOpts = typeof arg === "string" ? { description: arg } : arg;
+  const { label, enumValues, ...rest } = opts;
+  return pluginField(key, label ?? humanize(key), {
+    ...rest,
     type,
     ...(enumValues === undefined ? {} : { enumValues: [...enumValues] }),
   });
-  return { field, read, at };
 }
 
-export function str(
-  key: string,
-  label: string,
-  options: ParamOptions & { at?: Param["at"] } = {},
-): Param {
-  const { enumValues, required } = options;
-  const readValue = (input: Input) => readString(input, key, required);
-  const readChoice = (input: Input) =>
-    readEnum(input, key, enumValues ?? [], required);
-  const read = enumValues === undefined ? readValue : readChoice;
-  return param(key, label, "string", read, options);
+export function str(key: string, arg: ParamArg = {}): Param {
+  return { field: makeField(key, "string", arg) };
 }
 
-export function id(key: string, label: string, placeholder?: string): Param {
-  return str(key, label, { required: true, at: "path", placeholder });
+export function req(key: string, placeholder?: string, label?: string): Param {
+  return str(key, { required: true, placeholder, label });
 }
 
-export function bool(key: string, label: string): Param {
-  return param(key, label, "boolean", (input) => {
-    const value = input[key];
-    if (value !== undefined && typeof value !== "boolean") {
-      throw new Error(`${key} must be a boolean`);
-    }
-    return value;
-  });
+export function bool(key: string): Param {
+  return { field: makeField(key, "boolean") };
 }
 
-export function int(
-  key: string,
-  label: string,
-  max: number,
-  description: string,
-): Param {
-  return param(
-    key,
-    label,
-    "number",
-    (input) => {
-      const value = input[key];
-      const valid =
-        value === undefined ||
-        (typeof value === "number" &&
-          Number.isSafeInteger(value) &&
-          value >= 1 &&
-          value <= max);
-      if (!valid) {
-        throw new Error(
-          `${key} must be an integer between 1 and ${String(max)}`,
-        );
-      }
-      return value;
-    },
-    { description },
-  );
+export function int(key: string, max: number, description: string): Param {
+  return { field: makeField(key, "number", description), max };
 }
 
 export function strs(
   key: string,
-  label: string,
-  options: ParamOptions & { allowed?: readonly string[] } = {},
+  arg: ParamArg = {},
+  allowed?: readonly string[],
 ): Param {
-  const { allowed, ...fieldOptions } = options;
-  return param(
-    key,
-    label,
-    "string_array",
-    (input) =>
-      readStringArray(input, key, { required: options.required, allowed }),
-    fieldOptions,
-  );
+  return { field: makeField(key, "string_array", arg), allowed };
 }
 
-export function jsonObject(
-  key: string,
-  label: string,
-  options: ParamOptions = {},
-): Param {
-  return param(
-    key,
-    label,
-    "json",
-    (input) => {
-      const value = input[key];
-      if (value === undefined && options.required !== true) {
-        return undefined;
-      }
-      if (!isPlainRecord(value) || !isJsonSerializable(value)) {
-        throw new Error(`${key} must be a JSON object`);
-      }
-      return value;
-    },
-    options,
-  );
+export function jsonObject(key: string, arg: ParamArg = {}): Param {
+  return { field: makeField(key, "json", arg) };
 }
 
-export function metadata(allowNullValues: boolean): Param {
-  const hint = allowNullValues ? METADATA_UPDATE_HINT : METADATA_CREATE_HINT;
-  return param(
-    "metadata",
-    "Metadata",
-    "json",
-    (input) => {
-      const value = input.metadata;
-      if (value === undefined) {
-        return undefined;
-      }
-      if (!isPlainRecord(value)) {
+function makeMetadata(allowNull: boolean): Param {
+  const createHint = "Optional JSON object of string key/value pairs.";
+  const updateHint =
+    "Optional JSON object of string values (use null to remove a key).";
+  const allowedType = allowNull ? "string or null" : "string";
+  return {
+    field: makeField("metadata", "json", allowNull ? updateHint : createHint),
+    parse(raw) {
+      if (!isPlainRecord(raw)) {
         throw new Error("metadata must be a JSON object of string values");
       }
-      const allowedType = allowNullValues ? "string or null" : "string";
-      for (const [entryKey, entryValue] of Object.entries(value)) {
+      for (const [entryKey, entryValue] of Object.entries(raw)) {
+        if (RESERVED_OBJECT_KEYS.has(entryKey)) {
+          throw new Error(`metadata.${entryKey} is not allowed`);
+        }
         if (
           typeof entryValue !== "string" &&
-          !(allowNullValues && entryValue === null)
+          !(allowNull && entryValue === null)
         ) {
           throw new Error(`metadata.${entryKey} must be a ${allowedType}`);
         }
       }
-      return { ...value };
+      return { ...raw };
     },
-    { description: hint },
-  );
+  };
 }
 
-export const DOMAIN_DATA: Param = param(
-  "domain_data",
-  "Domain data",
-  "json",
-  (input) => {
-    const value = input.domain_data;
-    if (value === undefined) {
-      return undefined;
-    }
-    if (!Array.isArray(value)) {
+export const METADATA_CREATE = makeMetadata(false);
+export const METADATA_UPDATE = makeMetadata(true);
+
+export const DOMAIN_DATA: Param = {
+  field: makeField(
+    "domain_data",
+    "json",
+    'Optional array of objects with domain and state ("verified" or "pending").',
+  ),
+  parse(raw) {
+    if (!Array.isArray(raw)) {
       throw new Error(
         "domain_data must be an array of { domain, state } objects",
       );
     }
-    return Array.from(value, (entry: unknown) => {
+    return Array.from(raw, (entry: unknown) => {
       if (!isPlainRecord(entry)) {
         throw new Error(
           "domain_data entries must be objects with domain and state",
         );
       }
       return {
-        domain: readString(entry, "domain", true),
-        state: readEnum(entry, "state", DOMAIN_DATA_STATES, true),
+        domain: requireText(entry, "domain"),
+        state: requireEnum(entry, "state", DOMAIN_DATA_STATES),
       };
     });
   },
-  {
-    description:
-      'Optional array of objects with domain and state ("verified" or "pending").',
-  },
-);
+};
 
 export const IDEMPOTENCY_KEY: Param = str(
   "idempotency_key",
-  "Idempotency key",
-  {
-    at: "header",
-    description:
-      "Optional unique string sent in the Idempotency-Key header to prevent duplicate writes on retry.",
-  },
+  "Optional unique string sent in the Idempotency-Key header to prevent duplicate writes on retry.",
 );
 
 const CONFIRM_DELETE_FIELD = pluginField("confirm", "Confirm deletion", {
@@ -430,25 +356,23 @@ const CONFIRM_DELETE_FIELD = pluginField("confirm", "Confirm deletion", {
 });
 
 export const PAGINATION: readonly Param[] = [
-  int("limit", "Limit", 100, "Maximum number of records to return (1 to 100)."),
-  str("before", "Before cursor", {
+  int("limit", 100, "Maximum number of records to return (1 to 100)."),
+  str("before", {
+    label: "Before cursor",
     description: "Object ID defining the previous page boundary.",
   }),
-  str("after", "After cursor", {
+  str("after", {
+    label: "After cursor",
     description: "Object ID defining the next page boundary.",
   }),
-  str("order", "Order", {
+  str("order", {
     description: "Sort order by creation time.",
     enumValues: ORDER_VALUES,
   }),
 ];
 
-export interface ActionDef {
-  id: string;
-  title: string;
-  description: string;
-  route: `${HttpMethod} /${string}`;
-  params?: readonly Param[];
+interface ActionOptions {
+  title?: string;
   confirm?: string;
   noPasswords?: true;
   requireAny?: string;
@@ -456,67 +380,92 @@ export interface ActionDef {
   check?: (input: Input) => void;
 }
 
-function prepareRequest(
-  def: ActionDef,
-  method: HttpMethod,
-  template: string,
-  input: Input,
-): PreparedRequest {
-  const params = def.params ?? [];
-  if (def.confirm !== undefined) {
-    requireConfirm(input, def.confirm);
+/** Turns a declarative action definition into a WorkOS action spec. */
+export function action(
+  actionId: string,
+  route: `${HttpMethod} /${string}`,
+  description: string,
+  rawParams: readonly (Param | string)[],
+  options: ActionOptions = {},
+): WorkosActionSpec {
+  const method = HTTP_METHODS.find((m) => route.startsWith(`${m} /`));
+  if (method === undefined) {
+    throw new Error(`${actionId} has an invalid route`);
   }
-  if (def.noPasswords === true) {
-    assertNoPasswordFields(input);
+  if (method === "DELETE" && options.confirm === undefined) {
+    throw new Error(`${actionId} must require confirm for DELETE`);
   }
-  const path = template.replaceAll(/\{(\w+)\}/g, (_match, key: string) =>
-    readPathParam(input, key),
+  const params = rawParams.map((entry) =>
+    typeof entry === "string" ? str(entry) : entry,
   );
-  def.check?.(input);
-  const values: Record<string, unknown> = {};
-  let idempotencyKey: string | undefined;
-  for (const { field, read, at } of params) {
-    if (at === "header") {
-      idempotencyKey = readString(input, field.key);
-    } else if (at === undefined) {
-      const value = read(input);
-      if (value !== undefined) {
-        values[field.key] = value;
-      }
+  const template = route.slice(method.length + 1);
+  const pathKeys = new Set<string>();
+  for (const [, key] of template.matchAll(/\{(\w+)\}/g)) {
+    const declared = params.find((entry) => entry.field.key === key);
+    if (declared?.field.type !== "string" || !declared.field.required) {
+      throw new Error(`${actionId} route misses required path param ${key}`);
+    }
+    pathKeys.add(key);
+  }
+  const fields: DesktopPluginFieldDefinition[] = [];
+  const valueParams: Param[] = [];
+  let hasIdempotency = false;
+  for (const entry of params) {
+    fields.push(entry.field);
+    if (entry.field.key === "idempotency_key") {
+      hasIdempotency = true;
+    } else if (!pathKeys.has(entry.field.key)) {
+      valueParams.push(entry);
     }
   }
-  if (def.requireAny !== undefined && Object.keys(values).length === 0) {
-    throw new Error(def.requireAny);
-  }
-  const request: PreparedRequest = { method, path };
-  if (method === "GET") {
-    request.query = values;
-  } else if (method !== "DELETE" && def.noBody !== true) {
-    request.body = values;
-  }
-  if (idempotencyKey !== undefined) {
-    request.idempotencyKey = idempotencyKey;
-  }
-  return request;
-}
-
-/** Turns a declarative action definition into a WorkOS action spec. */
-export function defineAction(def: ActionDef): WorkosActionSpec {
-  const method = HTTP_METHODS.find((m) => def.route.startsWith(`${m} /`));
-  if (method === undefined) {
-    throw new Error(`${def.id} has an invalid route`);
-  }
-  const template = def.route.slice(method.length + 1);
-  const fields = (def.params ?? []).map((entry) => entry.field);
-  if (def.confirm !== undefined) {
+  if (options.confirm !== undefined) {
     fields.push(CONFIRM_DELETE_FIELD);
   }
   return {
-    id: def.id,
-    title: def.title,
-    description: def.description,
+    id: actionId,
+    title: options.title ?? humanize(actionId),
+    description,
     riskLevel: method === "GET" ? "read" : "write",
     fields,
-    prepare: (input) => prepareRequest(def, method, template, input),
+    prepare(input) {
+      if (options.confirm !== undefined) {
+        requireConfirm(input, options.confirm);
+      }
+      if (options.noPasswords === true) {
+        assertNoPasswordFields(input);
+      }
+      const path = template.replaceAll(/\{(\w+)\}/g, (_match, key: string) =>
+        readPathParam(input, key),
+      );
+      options.check?.(input);
+      const values: Record<string, unknown> = {};
+      for (const param of valueParams) {
+        const value = readParam(param, input);
+        if (value !== undefined) {
+          values[param.field.key] = value;
+        }
+      }
+      if (
+        options.requireAny !== undefined &&
+        Object.keys(values).length === 0
+      ) {
+        throw new Error(options.requireAny);
+      }
+      const request: PreparedRequest = { method, path };
+      if (method === "GET") {
+        if (valueParams.length > 0) {
+          request.query = values;
+        }
+      } else if (method !== "DELETE" && options.noBody !== true) {
+        request.body = values;
+      }
+      if (hasIdempotency) {
+        const key = readString(input, "idempotency_key");
+        if (key !== undefined) {
+          request.idempotencyKey = key;
+        }
+      }
+      return request;
+    },
   };
 }
