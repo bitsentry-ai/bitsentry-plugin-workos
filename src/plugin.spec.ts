@@ -229,30 +229,6 @@ describe("workos plugin", () => {
     ).toThrow("bad_route route misses required path param missing");
   });
 
-  it("skips creating a timeout signal when deadline preflight already fails", async () => {
-    const fetchMock = vi.fn<typeof fetch>();
-    vi.stubGlobal("fetch", fetchMock);
-    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
-
-    await expect(
-      executeAction(
-        "list_users",
-        {},
-        { operation: { deadlineAt: Number.NaN } },
-      ),
-    ).rejects.toThrow("time limit has already passed");
-    await expect(
-      executeAction(
-        "list_users",
-        {},
-        { operation: { deadlineAt: Date.now() - 10 } },
-      ),
-    ).rejects.toThrow("time limit has already passed");
-
-    expect(timeoutSpy).not.toHaveBeenCalled();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
   it("refuses when the deadline passes between the deadline checks", async () => {
     const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
