@@ -1,8 +1,14 @@
-import { desktopCodePluginSchema } from "@bitsentry/plugin-sdk";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  assertPluginManifestSafety,
+  desktopCodePluginSchema,
+  toPluginDescriptor,
+  type DesktopPluginCodeActionContext,
+  type DesktopPluginOperationContext,
+} from "@bitsentry/plugin-sdk";
+import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 
+import { action, req } from "./input";
 import { plugin } from "./plugin";
-import type { WorkosActionContext, WorkosOperationContext } from "./types";
 
 const TEST_API_KEY = "sk_test_secret_value_12345";
 
@@ -18,9 +24,9 @@ function makeContext(
   input: Record<string, unknown>,
   options: {
     auth?: Record<string, unknown>;
-    operation?: WorkosOperationContext;
+    operation?: DesktopPluginOperationContext;
   } = {},
-): WorkosActionContext {
+): DesktopPluginCodeActionContext {
   return {
     pluginId: plugin.id,
     actionId,
@@ -36,7 +42,7 @@ function executeAction(
   input: Record<string, unknown>,
   options: {
     auth?: Record<string, unknown>;
-    operation?: WorkosOperationContext;
+    operation?: DesktopPluginOperationContext;
   } = {},
 ) {
   const action = plugin.actions.find((candidate) => candidate.id === actionId);
@@ -64,6 +70,18 @@ function parseJsonBody(body: RequestInit["body"]): unknown {
   return JSON.parse(body);
 }
 
+function firstCall(mock: Mock<typeof fetch>): {
+  url: string;
+  init: RequestInit;
+} {
+  const call = mock.mock.calls.at(0);
+  if (call === undefined) {
+    throw new Error("fetch was not called");
+  }
+  const [input, init = {}] = call;
+  return { url: input instanceof Request ? input.url : input.toString(), init };
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -74,6 +92,177 @@ describe("workos plugin", () => {
     const parsed = desktopCodePluginSchema.parse(plugin);
     const ids = parsed.actions.map((action) => action.id);
     expect(new Set(ids).size).toBe(ids.length);
+    expect(() => {
+      assertPluginManifestSafety(toPluginDescriptor(plugin));
+    }).not.toThrow();
+  });
+
+  it("returns a failure for a 3xx answer without reading or following it", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response("moved", {
+        status: 302,
+        headers: { Location: "https://evil.example" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await executeAction("list_users", {});
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(firstCall(fetchMock).init.redirect).toBe("manual");
+    expect(result).toEqual({
+      ok: false,
+      status: 302,
+      summary:
+        "WorkOS list_users answered with a redirect (HTTP 302). BitSentry does not follow redirects from WorkOS.",
+    });
+  });
+
+  it("reports a redirect even when cancelling its body fails", async () => {
+    const body = new ReadableStream({
+      cancel() {
+        throw new Error("reset");
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(new Response(body, { status: 307 })),
+    );
+
+    const result = await executeAction("list_users", {});
+
+    expect(result.ok).toBe(false);
+    expect(result.status).toBe(307);
+    expect(result.summary).toContain("answered with a redirect (HTTP 307)");
+  });
+
+  it("refuses sparse arrays instead of skipping their holes", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      executeAction("list_events", { events: Array.from({ length: 1 }) }),
+    ).rejects.toThrow("events must contain only non-empty strings");
+    await expect(
+      executeAction("list_events", { events: new Array<string>(1) }),
+    ).rejects.toThrow("events must contain only non-empty strings");
+    await expect(
+      executeAction("create_organization", {
+        name: "Acme",
+        domain_data: new Array<unknown>(1),
+      }),
+    ).rejects.toThrow("domain_data entries must be objects");
+    await expect(
+      executeAction("api_get", {
+        path: "/organizations",
+        query: { domains: new Array<string>(1) },
+      }),
+    ).rejects.toThrow("query.domains must be a string, number, boolean");
+    await expect(
+      executeAction("api_request", {
+        method: "POST",
+        path: "/organizations",
+        body: new Array<unknown>(1),
+      }),
+    ).rejects.toThrow("body must be JSON-serializable");
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses cyclic, overly nested, and reserved-key JSON payloads", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    await expect(
+      executeAction("api_request", {
+        method: "POST",
+        path: "/organizations",
+        body: cyclic,
+      }),
+    ).rejects.toThrow("body must be JSON-serializable");
+
+    let deep: Record<string, unknown> = { leaf: true };
+    for (let depth = 0; depth < 35; depth += 1) {
+      deep = { child: deep };
+    }
+    await expect(
+      executeAction("api_request", {
+        method: "POST",
+        path: "/organizations",
+        body: deep,
+      }),
+    ).rejects.toThrow("body must be JSON-serializable");
+
+    const polluted: unknown = JSON.parse('{"__proto__":{"polluted":true}}');
+    await expect(
+      executeAction("api_request", {
+        method: "POST",
+        path: "/organizations",
+        body: polluted,
+      }),
+    ).rejects.toThrow("body must be JSON-serializable");
+
+    const pollutedMeta: unknown = JSON.parse('{"__proto__":"bad"}');
+    await expect(
+      executeAction("create_organization", {
+        name: "Acme",
+        metadata: pollutedMeta,
+      }),
+    ).rejects.toThrow("metadata.__proto__ is not allowed");
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("enforces DELETE confirm and declared path params at action definition time", () => {
+    expect(() =>
+      action("bad_delete", "DELETE /items/{id}", "Delete item.", [
+        req("id", "item_..."),
+      ]),
+    ).toThrow("bad_delete must require confirm for DELETE");
+
+    expect(() =>
+      action("bad_route", "GET /items/{missing}", "Get item.", []),
+    ).toThrow("bad_route route misses required path param missing");
+  });
+
+  it("refuses when the deadline passes between the deadline checks", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+    const now = Date.now();
+    vi.spyOn(Date, "now")
+      .mockReturnValueOnce(now)
+      .mockReturnValue(now + 1);
+
+    await expect(
+      executeAction(
+        "delete_organization",
+        { id: "org_1", confirm: true },
+        { operation: { deadlineAt: now + 1 } },
+      ),
+    ).rejects.toThrow(
+      "time limit has already passed. Nothing was sent to WorkOS.",
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses a response body larger than the SDK limit", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        new Response("{}", {
+          status: 200,
+          headers: { "Content-Length": String(64 * 1024 * 1024) },
+        }),
+      ),
+    );
+
+    await expect(executeAction("list_users", {})).rejects.toThrow(
+      "WorkOS list_users answered with a body larger than",
+    );
   });
 
   it("sends Bearer auth and SDK-style comma-joined array query params on GET", async () => {
@@ -85,7 +274,9 @@ describe("workos plugin", () => {
       ],
       list_metadata: { before: null, after: "org_2" },
     };
-    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(payload));
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(jsonResponse(payload));
     vi.stubGlobal("fetch", fetchMock);
 
     const result = await executeAction("list_organizations", {
@@ -95,7 +286,7 @@ describe("workos plugin", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const { url, init } = firstCall(fetchMock);
     expect(url).toBe(
       "https://api.workos.com/organizations?domains=acme.com%2Cbeta.io&limit=20&order=asc",
     );
@@ -115,14 +306,16 @@ describe("workos plugin", () => {
 
   it("URL-encodes path parameters without collapsing segments", async () => {
     const payload = { id: "org_1", external_id: "tenant/prod 1" };
-    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(payload));
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(jsonResponse(payload));
     vi.stubGlobal("fetch", fetchMock);
 
     const result = await executeAction("get_organization_by_external_id", {
       external_id: "tenant/prod 1",
     });
 
-    const [url] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const { url } = firstCall(fetchMock);
     expect(url).toBe(
       "https://api.workos.com/organizations/external_id/tenant%2Fprod%201",
     );
@@ -132,7 +325,9 @@ describe("workos plugin", () => {
 
   it("maps POST bodies and refuses password fields on create_user", async () => {
     const created = { id: "user_1", email: "oncall@example.com" };
-    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(created, 201));
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(jsonResponse(created, 201));
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(
@@ -151,7 +346,7 @@ describe("workos plugin", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const { url, init } = firstCall(fetchMock);
     expect(url).toBe("https://api.workos.com/user_management/users");
     expect(init.method).toBe("POST");
     expect(init.headers).toMatchObject({
@@ -174,7 +369,7 @@ describe("workos plugin", () => {
 
   it("forwards Idempotency-Key header on audit log event creation", async () => {
     const fetchMock = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValue(new Response(null, { status: 201 }));
     vi.stubGlobal("fetch", fetchMock);
 
@@ -192,7 +387,7 @@ describe("workos plugin", () => {
       idempotency_key: "evt-key-123",
     });
 
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const { url, init } = firstCall(fetchMock);
     expect(url).toBe("https://api.workos.com/audit_logs/events");
     expect(init.method).toBe("POST");
     expect(init.headers).toMatchObject({
@@ -211,7 +406,7 @@ describe("workos plugin", () => {
   });
 
   it("refuses deletes without confirm: true and makes no fetch call", async () => {
-    const fetchMock = vi.fn();
+    const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(
@@ -231,7 +426,7 @@ describe("workos plugin", () => {
   });
 
   it("refuses empty and dot path parameters without calling fetch", async () => {
-    const fetchMock = vi.fn();
+    const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(executeAction("get_organization", { id: "" })).rejects.toThrow(
@@ -248,7 +443,7 @@ describe("workos plugin", () => {
   });
 
   it("refuses invalid api_get and api_request paths before calling fetch", async () => {
-    const fetchMock = vi.fn();
+    const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
 
     const invalidPaths = [
@@ -284,7 +479,7 @@ describe("workos plugin", () => {
 
   it("maps non-2xx JSON errors with truncation and never leaks apiKey", async () => {
     const longDetail = `${"x".repeat(350)} ${TEST_API_KEY}`;
-    const fetchMock = vi.fn().mockResolvedValue(
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse(
         {
           code: "invalid_request",
@@ -326,7 +521,7 @@ describe("workos plugin", () => {
 
   it("returns retryAfter in data for HTTP 429 responses", async () => {
     const fetchMock = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValue(
         jsonResponse(
           { code: "rate_limit_exceeded", message: "Too many requests" },
@@ -350,7 +545,7 @@ describe("workos plugin", () => {
   it("says whether a write may have been applied when WorkOS cannot be reached", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockRejectedValue(new TypeError("fetch failed")),
+      vi.fn<typeof fetch>().mockRejectedValue(new TypeError("fetch failed")),
     );
 
     await expect(
@@ -364,7 +559,7 @@ describe("workos plugin", () => {
   });
 
   it("refuses before calling fetch when the deadline has passed or the step was cancelled", async () => {
-    const fetchMock = vi.fn();
+    const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(
@@ -383,6 +578,13 @@ describe("workos plugin", () => {
         { operation: { signal: AbortSignal.abort() } },
       ),
     ).rejects.toThrow("the step was cancelled. Nothing was sent to WorkOS.");
+    await expect(
+      executeAction(
+        "list_organizations",
+        {},
+        { operation: { deadlineAt: Number.NaN } },
+      ),
+    ).rejects.toThrow("time limit has already passed");
 
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -391,8 +593,8 @@ describe("workos plugin", () => {
     const controller = new AbortController();
     let capturedSignal: AbortSignal | undefined;
 
-    const fetchMock = vi.fn().mockImplementation(
-      (_url: string, init?: RequestInit) =>
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(
+      (_url, init) =>
         new Promise((_resolve, reject) => {
           capturedSignal = init?.signal ?? undefined;
           capturedSignal?.addEventListener("abort", () => {

@@ -23,8 +23,8 @@
     "build": "rm -rf dist && tsc6 -p tsconfig.build.json",
     "format": "prettier --check .",
     "format:fix": "prettier --write .",
-    "lint": "eslint .",
-    "lint:fix": "eslint . --fix",
+    "lint": "bitsentry-check-lint-escapes && eslint . --max-warnings 0",
+    "lint:fix": "bitsentry-check-lint-escapes && eslint . --fix --max-warnings 0",
     "test": "vitest run",
     "typecheck": "tsc6 -p tsconfig.json --noEmit",
     "knip": "knip"
@@ -38,17 +38,20 @@
   },
   "homepage": "https://github.com/bitsentry-ai/bitsentry-plugin-workos#readme",
   "devDependencies": {
-    "@bitsentry/plugin-sdk": "^0.1.0",
     "@eslint/js": "^10.0.1",
     "@types/node": "^25.3.0",
+    "@vitest/eslint-plugin": "^1.6.28",
     "eslint": "^10.5.0",
     "eslint-plugin-sonarjs": "^4.2.2",
     "eslint-plugin-unicorn": "^68.0.0",
     "globals": "^17.6.0",
+    "knip": "6.42.1",
     "prettier": "^3.8.3",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "typescript-eslint": "^8.63.0",
-    "vitest": "^4.0.8",
-    "knip": "6.42.1"
+    "vitest": "^4.0.8"
+  },
+  "dependencies": {
+    "@bitsentry/plugin-sdk": "https://github.com/bitsentry-ai/bitsentry-plugin-sdk/releases/download/v0.3.0/bitsentry-plugin-sdk-0.3.0.tgz"
   }
 }

@@ -5,13 +5,13 @@
 ## Hard stops
 
 - Requests go only to `https://api.workos.com` with `redirect: "manual"`, and a 3xx answer is a failure. Never make the base URL configurable or follow redirects.
-- `api_get` is a read action, so it refuses paths that return secrets or end sessions (`API_GET_REFUSED_PREFIXES` in `src/actions/escape-hatch.ts`). Add to that list when WorkOS adds such an endpoint.
+- `api_get` is a read action, so it refuses paths that return secrets or end sessions (`API_GET_REFUSED_PREFIXES` in `src/escape-hatch.ts`). Add to that list when WorkOS adds such an endpoint.
 - Never log, return, or include `apiKey` in any error message, summary, or thrown exception.
 - Never add plaintext password fields to user actions. Passwords do not belong in runbooks.
 - Every delete action (and `api_request` with method `DELETE`) requires `confirm: true`. Refuse before any network call otherwise.
 - Read-only actions (`GET`) have `riskLevel: "read"`; all mutating actions have `riskLevel: "write"`.
 - Validate all inputs, path parameters, and `api_get`/`api_request` paths before calling `fetch`. Refuse `.` and `..` path segments, protocol prefixes, duplicate slashes, and `?` or `#` in paths.
-- Keep zero runtime dependencies. Use plain `fetch` and `AbortSignal.any`.
+- The only runtime dependency is `@bitsentry/plugin-sdk`, imported at runtime only through its zod-free subpaths (`/http`, `/parsers`, `/runtime`); the package root is type-only outside tests. Send requests with plain `fetch`, never SDK `fetchJson`, which uses `redirect: "error"` and retries.
 - Tests stub `globalThis.fetch`. Never call the real WorkOS API from tests.
 
 ## Verify
